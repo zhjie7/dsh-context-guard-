@@ -17,6 +17,7 @@ import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
 import { AutoContinue } from './continue.js'
 import { createContextCommand, formatStatus } from './commands.js'
+import { computeAdaptiveRetainTokens, findFullCompactionRange } from './compact.js'
 import { spillToolResult, SPILL_DIR_NAME } from './spill.js'
 import { buildDeterministicSummary, summarizeWithSettings } from './summarize.js'
 import {
@@ -122,6 +123,7 @@ export default class ContextGuard extends BasicCompactionEngine {
       minTextChars: guardConfig.continueMinTextChars,
       duplicateMinChars: guardConfig.continueDuplicateMinChars,
       compareWindowChars: guardConfig.continueCompareWindowChars,
+      isNearContextLimit: agent => this.isNearContextLimit(agent),
       log: message => this.log(message),
       onStatus: (sessionId, status) => this.recordStatus(sessionId, status),
     })
@@ -221,7 +223,9 @@ export default class ContextGuard extends BasicCompactionEngine {
     let text
     switch (event?.type) {
       case 'continue':
-        text = `自动续写 #${event.count}（本次约 ${event.outputTokens} tokens，累计约 ${event.totalTokens}）`
+        text = event.recovery
+          ? `上下文逼近上限（无可见正文），自动续写 #${event.count}（本次约 ${event.outputTokens} tokens，累计约 ${event.totalTokens}）`
+          : `自动续写 #${event.count}（本次约 ${event.outputTokens} tokens，累计约 ${event.totalTokens}）`
         break
       case 'continue-stop': {
         const reasonLabel = {
@@ -315,6 +319,42 @@ export default class ContextGuard extends BasicCompactionEngine {
       persistent: this.persistent,
       session,
     })
+  }
+
+  /**
+   * True when a truncated turn has almost no output budget left. In that
+   * state a reasoning-only `max-tokens` finish is caused by context starvation
+   * rather than a reasoning loop, so one continuation after compaction is
+   * justified even without visible body text.
+   */
+  isNearContextLimit(agent) {
+    try {
+      if (!this.guardConfig.features.compaction) return false
+      const session = agent?.session
+      if (session === undefined) return false
+      const measurement = this.ctx.tokenMeter?.measure?.(session)
+      if (!Number.isFinite(measurement?.totalTokens)) return false
+      let window
+      try {
+        const pressure = this.ctx.tokenMeter?.contextPressure?.(session)
+        if (Number.isInteger(pressure?.contextWindow) && pressure.contextWindow > 0) {
+          window = pressure.contextWindow
+        }
+      } catch {
+        // Fall through to header/default capacity.
+      }
+      if (!Number.isInteger(window) || window <= 0) {
+        const config = session.requestHeader?.()?.config
+        if (Number.isInteger(config?.contextWindow) && config.contextWindow > 0) {
+          window = config.contextWindow
+        }
+      }
+      if (!Number.isInteger(window) || window <= 0) window = this.guardConfig.defaultContextWindow
+      const reserve = Math.max(1024, this.guardConfig.reserveOutputTokens)
+      return measurement.totalTokens >= window - reserve
+    } catch {
+      return false
+    }
   }
 
   getSessionOverride(agent) {
@@ -459,16 +499,106 @@ export default class ContextGuard extends BasicCompactionEngine {
   }
 
   /**
-   * Model-switch pressure takes this entry directly instead of compactIfNeeded,
-   * so enforce the same conflict gate here. Dynamic ratio/retain overrides are
-   * still applied by compactIfNeeded before the normal pressure path.
+   * Model-switch pressure and the normal pre-step pressure path both enter
+   * here. Convert the total-token low watermark into a realistic tail budget
+   * (subtracting fixed tools/system overhead), then fall back to compacting the
+   * full remaining surface if keeping even the latest step cannot fit.
    */
   async compactPressure(agent, header, signal, requireBelowThreshold) {
     if (!this.guardConfig.features.compaction) return null
     if (this.isBlockedByBillionContext()) return null
-    // No await before entering the parent: preserve the synchronous window
-    // where `this.config` was just armed by compactIfNeeded.
-    return super.compactPressure(agent, header, signal, requireBelowThreshold)
+
+    const session = agent?.session
+    let thresholdTokens
+    try {
+      const window = this.resolvePressureWindow(agent, header)
+      const effective = this.effectiveFor(agent, window)
+      thresholdTokens = effective.high
+      const reserved = Number.isInteger(header?.config?.maxTokens) ? header.config.maxTokens : 0
+      if (reserved > 0 && window - reserved > 0) {
+        thresholdTokens = Math.min(thresholdTokens, window - reserved)
+      }
+      if (effective.warning) this.recordStatus(String(session.id), { type: 'watermark-warning', message: effective.warning })
+
+      const measurement = this.ctx.tokenMeter?.measure?.(session, header)
+      const adaptive = computeAdaptiveRetainTokens({
+        session,
+        measurement,
+        thresholdTokens,
+        lowTokens: effective.low,
+        summaryMaxTokens: this.guardConfig.summaryMaxTokens,
+      })
+      if (adaptive !== undefined) {
+        const { retainRatio: _dropRatio, ...rest } = this.config
+        this.config = {
+          ...rest,
+          thresholdRatio: effective.high / window,
+          headroomTokens: 0,
+          retainTokens: adaptive.retainTokens,
+          maxTokens: this.guardConfig.maxTokens,
+          compactionRetries: this.guardConfig.compactionRetries,
+          maxOverflowRetries: this.guardConfig.maxOverflowRetries,
+        }
+      }
+    } catch {
+      // Keep the stock pressure path when measurement/history is unavailable
+      // (for example a minimal test double or an early pre-request step).
+    }
+
+    try {
+      return await super.compactPressure(agent, header, signal, requireBelowThreshold)
+    } catch (error) {
+      if (signal?.aborted) throw error
+      const message = errorMessage(error)
+      if (!/still above threshold|no safe compaction range/i.test(message)) throw error
+      const range = findFullCompactionRange(session)
+      if (range === null) throw error
+
+      // If the stock loop already made enough progress before throwing, do not
+      // run another summary. Otherwise compact the widest balanced range.
+      let current
+      try {
+        current = this.ctx.tokenMeter?.measure?.(session, header)
+      } catch {
+        // Proceed with fallback if measurement is unavailable.
+      }
+      if (Number.isFinite(current?.totalTokens) && Number.isFinite(thresholdTokens)
+        && current.totalTokens < thresholdTokens) {
+        return null
+      }
+
+      this.info(`pressure compaction fallback: compacting full surface range ${range.start}-${range.end}`)
+      const fallback = await this.compactRegion(range.start, range.end, agent, signal)
+      let finalMeasurement
+      try {
+        finalMeasurement = this.ctx.tokenMeter?.measure?.(session, header)
+      } catch {
+        // Treat unknown final pressure as success; the compaction itself committed.
+      }
+      const stillAbove = Number.isFinite(finalMeasurement?.totalTokens)
+        && Number.isFinite(thresholdTokens)
+        && finalMeasurement.totalTokens >= thresholdTokens
+      if (stillAbove && requireBelowThreshold) {
+        throw new Error(`compaction still above threshold after full-surface fallback (${finalMeasurement.totalTokens} >= ${thresholdTokens})`)
+      }
+      if (stillAbove) {
+        this.log(`compaction still above threshold after full-surface fallback (${finalMeasurement.totalTokens} >= ${thresholdTokens}); fixed request overhead may exceed the watermark`)
+      }
+      return fallback
+    }
+  }
+
+  /** Best-effort synchronous window lookup for a pressure pass. */
+  resolvePressureWindow(agent, header) {
+    const config = header?.config
+    if (Number.isInteger(config?.contextWindow) && config.contextWindow > 0) return config.contextWindow
+    try {
+      const pressure = this.ctx.tokenMeter?.contextPressure?.(agent?.session)
+      if (Number.isInteger(pressure?.contextWindow) && pressure.contextWindow > 0) return pressure.contextWindow
+    } catch {
+      // Fall through to default.
+    }
+    return this.guardConfig.defaultContextWindow
   }
 
   async summarize(input, agent, signal) {
