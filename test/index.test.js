@@ -390,7 +390,7 @@ test('disable gate allows explicit disable only when configured', async () => {
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
-test('tools/post-execute spills large results, strips decision.value, and leaves non-accept decisions alone', async () => {
+test('tools/post-execute spills large results, preserves structured decision.value, and leaves non-accept decisions alone', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-guard-tool-'))
   const wrapped = createGuard()
   const post = wrapped.listeners.get('tools/post-execute').at(-1)
@@ -403,9 +403,10 @@ test('tools/post-execute spills large results, strips decision.value, and leaves
   assert.match(accepted.content[0].text, /已保存到文件/)
   assert.equal(fs.existsSync(path.join(dir, SPILL_DIR_NAME)), true)
 
-  const withValue = await post(exec, result, async () => ({ kind: 'accept', value: { ok: true } }))
-  assert.equal(Object.hasOwn(withValue, 'value'), false)
-  assert.match(withValue.content[0].text, /已保存到文件/)
+  const structured = { kind: 'accept', value: { ok: true } }
+  const withValue = await post(exec, result, async () => structured)
+  assert.deepEqual(withValue, structured)
+  assert.equal(Object.hasOwn(withValue, 'content'), false)
 
   const block = { kind: 'block', feedback: [{ type: 'text', text: 'no' }] }
   const blocked = await post(exec, result, async () => block)
