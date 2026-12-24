@@ -4,7 +4,20 @@
 
 一个 npm 包、一个入口 `src/index.js`、一个 `/ctx` 命令；同时附带 `local-64k` 通用 agent 预设，不拆分入口，也不自动卸载或禁用其他插件。
 
-当前版本：**0.2.1**（在第一版评审落实的基础上，按《第二版评审结论》补齐保守让行、续写链重置、摘要 token 预算、pruner 边界与文档一致性）。
+当前版本：**0.2.3**（修复工具结果落盘对结构化 `value` 的兼容性；包含 0.2.2 的 `/ctx` 命令拦截与 64K 窗口对齐修复）。
+
+## 0.2.3 修复
+
+- **结构化工具结果保护**：当 `tools/post-execute` 的 `accept` 决策自带 `value` 时跳过落盘，与 DSH 官方 `spill-policy` 的行为一致，避免替换 `content` 时丢弃结构化 `value`。普通 `read` / `pwsh` 等文本结果仍按原规则落盘。
+- **真实 DSH 0.3.0-rc.5 环境验证备注**：
+  - 空白新会话里只有 `/ctx` 命令、还没有任何正常对话轮次时，DSH 的对话视图不会激活，命令卡片不显示；先发一条普通消息再运行 `/ctx` 即可看到结果。
+  - 自动续写成功完成后，DSH 仍会保留该轮 `turn/end.reason = max-tokens`，因此界面可能继续显示“已达到输出 token 上限”的提示；模型输出已经自动接续完成，可忽略该提示。
+  - 如果输出在纯推理阶段耗尽上限（可见正文少于 `continueMinTextChars`，默认 8 字符），自动续写会主动跳过，避免推理循环。
+
+## 0.2.2 修复
+
+- **`/ctx status` 被当作普通消息发给模型**：DSH 的 Web UI 只有在命令定义声明 `input` 时才会拦截并执行带参数的命令（`/ctx status`、`/ctx doctor` 等）；0.2.1 的 `ctx` 定义漏了 `input.hint`，服务端虽然注册成功，但 GUI 回车时把整行发给了模型。0.2.2 为 `/ctx` 补上 `input.hint`，并让粘贴多行 `/ctx` 命令时返回明确提示，要求逐条发送。
+- **64K 水位被模型信息覆盖成 1M**：如果本地 provider 的模型条目没有显式声明 `contextWindow`，DSH 的 pi-ai 适配层会按 `1000000` 估算，导致水位按 1M 算（687500/343750）。必须在 profile 的 `cordis.patch.yml` 对应模型下写明 `contextWindow: 65536`；本插件的 `defaultContextWindow: 65536` 只在模型信息缺失时才生效。
 
 ## 功能
 
@@ -60,7 +73,7 @@
 2. 在能够调用 `dsh` 的终端里执行（`<路径>` 换成本地实际路径）：
 
 ```powershell
-dsh plugin --profile desktop add "file:C:/Users/<你>/Downloads/dsh-context-guard-0.2.1.tgz"
+dsh plugin --profile desktop add "file:C:/Users/<你>/Downloads/dsh-context-guard-0.2.3.tgz"
 ```
 
 如果拿到的是解压后的插件目录，也可以在该目录内执行：
@@ -69,11 +82,12 @@ dsh plugin --profile desktop add "file:C:/Users/<你>/Downloads/dsh-context-guar
 dsh plugin --profile desktop add .
 ```
 
-3. 重新打开 DSH Desktop。新建会话时在 Agent 预设里选择 **Local 64K**（id：`local-64k`），模型选择你现有的本地 llama.cpp 模型路由。
+3. 检查 profile 的 `cordis.patch.yml`：本地 provider 的模型条目必须显式写 `contextWindow: 65536`（DSH 的 pi-ai 适配层对未声明的模型默认按 1,000,000 窗口估算，会让压缩水位失效）。
+4. 重新打开 DSH Desktop。新建会话时在 Agent 预设里选择 **Local 64K**（id：`local-64k`），模型选择你现有的本地 llama.cpp 模型路由。
 
-> 从 0.1.0 / 0.2.0 升级：先完全退出 Desktop，再执行同样的 `dsh plugin --profile desktop add "file:.../dsh-context-guard-0.2.1.tgz"` 覆盖安装并重启。已有的 `~/.dsh/context-guard.json` 水位覆盖会继续生效。
+> 从 0.1.0 / 0.2.0 / 0.2.1 / 0.2.2 升级：先完全退出 Desktop，再执行同样的 `dsh plugin --profile desktop add "file:.../dsh-context-guard-0.2.3.tgz"` 覆盖安装并重启。已有的 `~/.dsh/context-guard.json` 水位覆盖会继续生效。
 >
-> `dsh plugin` 会把带 `dsh.bundle.patch` 的包自动加入 profile 的 bundle 层栈并安装依赖；如果提示找不到 `dsh` 命令，请使用 DSH Desktop 自带的 CLI（或与 Desktop 版本一致的 `dsh`）。也可以用 `pnpm` 手动在 profile 目录安装：`pnpm add file:C:/.../dsh-context-guard-0.2.1.tgz`，再确认 profile 的 `package.json` 中 `dsh.profile.bundles` 已包含 `dsh-context-guard`。
+> `dsh plugin` 会把带 `dsh.bundle.patch` 的包自动加入 profile 的 bundle 层栈并安装依赖；如果提示找不到 `dsh` 命令，请使用 DSH Desktop 自带的 CLI（或与 Desktop 版本一致的 `dsh`）。也可以用 `pnpm` 手动在 profile 目录安装：`pnpm add file:C:/.../dsh-context-guard-0.2.3.tgz`，再确认 profile 的 `package.json` 中 `dsh.profile.bundles` 已包含 `dsh-context-guard`。
 
 ### 验证安装
 
