@@ -134,6 +134,11 @@ export default class ContextGuard extends BasicCompactionEngine {
         const decision = await next()
         try {
           if (decision?.kind !== 'accept') return decision
+          // Structured tool outcomes carry `value`. Leave them untouched, as
+          // DSH's own spill-policy does: accept decisions may not carry both
+          // `value` and `content`, and dropping `value` would corrupt callers
+          // that consume the structured result.
+          if (Object.hasOwn(decision, 'value')) return decision
           const content = decision.content ?? result?.content
           if (!Array.isArray(content)) return decision
           let pruneThresholdChars
@@ -153,10 +158,7 @@ export default class ContextGuard extends BasicCompactionEngine {
             pruneThresholdChars,
           })
           if (replaced === null) return decision
-          // A decision that replaces `value` must not also carry `content`:
-          // the tools pipeline rejects both keys and would fail the call.
-          const { value: _replacedValue, ...withoutValue } = decision
-          return { ...withoutValue, content: replaced }
+          return { ...decision, content: replaced }
         } catch (error) {
           this.log(`post-execute hook failed: ${errorMessage(error)}`)
           return decision
