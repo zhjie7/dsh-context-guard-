@@ -232,7 +232,7 @@ test('buildDeterministicSummary produces a model-free bounded checkpoint', () =>
 
   const veryTight = buildDeterministicSummary({ input: { messages: huge }, maxTokens: 200 })
   assert.ok(estimateDeterministicSummaryTokens(veryTight.summary[0].text) <= 200)
-  assert.equal(veryTight.summary[0].text.includes('上下文压缩·确定性摘要'), true)
+  assert.match(veryTight.summary[0].text, /上下文压缩·确定性摘要/)
 
   const tokenMeter = { estimateMessage: message => 20 + Math.ceil(message.content[0].text.length / 4) }
   const metered = buildDeterministicSummary({ ctx: { tokenMeter }, input: { messages: huge }, maxTokens: 500 })

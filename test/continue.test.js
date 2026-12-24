@@ -43,7 +43,7 @@ test('AutoContinue steers once per truncated attempt and resets on a real user m
   const steered = []
   const agent = { session: { id: 'sess-1' }, steer: message => steered.push(message) }
   listeners.get('agent/assistant-stream')({ agent, frame: { type: 'start' } })
-  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'abcdefghijklmnop' } } })
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'text-delta', index: 0, text: 'abcdefghijkl' } } })
   listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'usage', usage: { inputTokens: 1, outputTokens: 12 } } } })
   listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } } })
 
