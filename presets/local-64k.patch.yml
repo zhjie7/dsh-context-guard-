@@ -1,0 +1,102 @@
+# Agent preset local-64k: general-purpose local agent baseline with the
+# single dsh-context-guard plugin replacing stock compaction-basic.
+#
+# The skill registry (@deepseek-ai/dsh-skill) is mounted by the host base
+# bundle; only the filesystem provider and model-facing skill loader belong
+# in an agent preset.
+- insert:
+    - id: preset-local-64k
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: local-64k
+        name: Local 64K
+        description: 本地 64K 通用 agent 预设：基础工具、按需 skills、上下文守护与自动续写。
+        order: 6
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are a capable general-purpose assistant and agent powered by the {{model}} model.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 16384
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+            config:
+              # Identical to rc.5's official standard/ptc/cordis presets. The
+              # loader evaluates !!js in its entry-tree context where baseUrl is
+              # bound (ctx.baseUrl), resolving @deepseek-ai/dsh-agent-preset's
+              # bundled skills (dsh-doc, dsh-upgrade-plugin). If a future build
+              # removes that binding, replace this row with your own
+              # customSkillDirs or remove customSkillDirs (project/user skill
+              # roots still work via includeDefaultRoots).
+              customSkillDirs:
+                - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
+            config:
+              catalogDescriptionMaxLength: 500
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: context-guard
+                name: dsh-context-guard
+                config:
+                  highRatio: 0.6875
+                  lowRatio: 0.34375
+                  reserveOutputTokens: 8192
+                  safetyMarginTokens: 2048
+                  maxTokens: 1536
+                  compactionRetries: 1
+                  maxOverflowRetries: 2
+                  # Feature kill switches. compaction=false stops AUTOMATIC
+                  # compaction and overflow recovery in this plugin and does
+                  # NOT restore stock dsh-compaction-basic; manual /ctx compact
+                  # stays available and status/doctor show a warning.
+                  features:
+                    compaction: true
+                    autoContinue: true
+                    spill: true
+                    audit: true
+              # Kept as the official model-free pruning layer. Interaction rule:
+              # dsh-context-guard caps its spill trigger at this thresholdChars
+              # and shrinks any spill notice so it fits <= thresholdChars, so
+              # pruner skips already-spilled results and never cuts their path.
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchTimeoutMs: 60000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
