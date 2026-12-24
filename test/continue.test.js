@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   AutoContinue,
   CONTINUATION_PROMPT,
+  CONTEXT_RECOVERY_PROMPT,
   assessContinuationQuality,
   decideContinue,
   hasRepeatedLine,
@@ -171,6 +172,21 @@ test('assessContinuationQuality bounds LCS comparison to the configured window',
   )
 })
 
+test('decideContinue allows empty output only when context-starvation recovery is enabled', () => {
+  const base = {
+    reason: { kind: 'max-tokens' },
+    aborted: false,
+    state: { count: 0, totalTokens: 0 },
+    outputTokens: 50,
+    limits,
+    textChars: 0,
+    minTextChars: 8,
+  }
+  assert.equal(decideContinue(base).reason, 'empty-output')
+  assert.equal(decideContinue({ ...base, allowEmptyOutput: true }).action, 'steer')
+  assert.equal(decideContinue({ ...base, allowEmptyOutput: true, state: { count: 3, totalTokens: 0 } }).reason, 'max-count')
+})
+
 test('AutoContinue refuses to steer a reasoning-only truncated turn', () => {
   const listeners = new Map()
   const ctx = { on: (name, fn) => listeners.set(name, fn) }
@@ -205,4 +221,38 @@ test('continuation thresholds cover Chinese prose, code, URL tails, and custom d
   const shortTail = '这是一段刚好超过十二个字的结尾。'
   const shortRepeat = '这是一段刚好超过十二个字的结尾。继续写新内容。'
   assert.equal(assessContinuationQuality({ text: shortRepeat, previousTail: shortTail, duplicateMinChars: 12 }).reason, 'duplicate-output')
+})
+
+test('AutoContinue uses one context-starvation recovery steer when reasoning-only truncation happens near the window limit', () => {
+  const listeners = new Map()
+  const ctx = { on: (name, fn) => listeners.set(name, fn) }
+  const statuses = []
+  const auto = new AutoContinue({
+    limits: { maxCount: 2, maxTotalTokens: 1000 },
+    isNearContextLimit: agent => agent.nearLimit === true,
+    onStatus: (id, status) => statuses.push(status),
+  })
+  auto.attach(ctx)
+  const steered = []
+  const agent = { session: { id: 'sess-starved' }, nearLimit: true, steer: message => steered.push(message) }
+
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'start' } })
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'reasoning-delta', index: 0, text: 'thinking at a full context window' } } })
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } } })
+  listeners.get('agent/turn-stopping')({ agent, signal: new AbortController().signal })
+
+  assert.equal(steered.length, 1)
+  assert.equal(steered[0].content[0].text, CONTEXT_RECOVERY_PROMPT)
+  assert.deepEqual(steered[0].source, { kind: 'context-guard-continue', attempt: 1 })
+  assert.equal(statuses.at(-1).type, 'continue')
+  assert.equal(statuses.at(-1).recovery, true)
+
+  // Once not near the limit, reasoning-only output is still skipped.
+  agent.nearLimit = false
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'start' } })
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'reasoning-delta', index: 0, text: 'thinking only' } } })
+  listeners.get('agent/assistant-stream')({ agent, frame: { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'max-tokens' } } } })
+  listeners.get('agent/turn-stopping')({ agent, signal: new AbortController().signal })
+  assert.equal(steered.length, 1)
+  assert.equal(statuses.at(-1).reason, 'empty-output')
 })
