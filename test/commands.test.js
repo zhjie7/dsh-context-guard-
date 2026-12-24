@@ -179,6 +179,8 @@ test('createContextCommand dispatches to plugin methods and maps ok/error', asyn
   }
   const command = createContextCommand(plugin)
   assert.equal(command.name, 'ctx')
+  assert.equal(typeof command.input?.hint, 'string')
+  assert.ok(command.input.hint.length > 0)
   const signal = new AbortController().signal
   const base = { commandId: 'cmd-1', agent: {}, signal, rawInput: '' }
   assert.equal((await command.handler(base)).kind, 'success')
@@ -195,4 +197,7 @@ test('createContextCommand dispatches to plugin methods and maps ok/error', asyn
   assert.equal(calls[3][3], 'cmd-1')
   assert.equal((await command.handler({ ...base, rawInput: 'disable billion-context' })).kind, 'error')
   assert.equal((await command.handler({ ...base, rawInput: 'bad' })).kind, 'error')
+  const multi = await command.handler({ ...base, rawInput: 'status\n/ctx doctor' })
+  assert.equal(multi.kind, 'error')
+  assert.match(multi.text, /只能执行一个 \/ctx 命令/)
 })

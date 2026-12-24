@@ -170,9 +170,21 @@ export function createContextCommand(plugin) {
   return {
     name: 'ctx',
     description: 'Context guard: watermarks, compaction, auto-continue diagnostics',
+    // DSH's Web UI only intercepts a command with arguments when the
+    // definition declares `input`; without it, `/ctx status` is sent to the
+    // model as ordinary chat text. Keep the hint short for the composer.
+    input: {
+      hint: '[status|doctor|compact|plugins|high N|low N|reset]',
+    },
     handler: async (invocation) => {
       try {
-        const parsed = parseContextArgs(invocation.rawInput)
+        const rawInput = String(invocation.rawInput ?? '')
+        // The composer submits one command line per message; a pasted block
+        // of several /ctx lines must not be silently mangled into bad args.
+        if (/\n/.test(rawInput.trim()) && /(^|\n)\s*\/ctx\b/i.test(rawInput)) {
+          return { kind: 'error', text: '每条消息只能执行一个 /ctx 命令，请分行逐条发送。' }
+        }
+        const parsed = parseContextArgs(rawInput)
         if (parsed.error) return { kind: 'error', text: `${parsed.error}\n${USAGE}` }
         switch (parsed.action) {
           case 'status': {
