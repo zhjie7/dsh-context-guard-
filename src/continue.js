@@ -6,7 +6,9 @@
  * is the official way to make a truncated turn continue (see the loop tests).
  *
  * Quality guards (review P1):
- * - skip when the truncated turn produced no/short visible text (reasoning-only);
+ * - skip when the truncated turn produced no/short visible text (reasoning-only),
+ *   unless the context is nearly full and the caller explicitly allows one
+ *   starvation-recovery continuation after compaction;
  * - compare the first visible sample of a continuation with the previous tail
  *   (longest common substring) to stop repeated endings;
  * - detect adjacent/threefold repeated non-trivial lines;
@@ -19,6 +21,11 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 export const CONTINUATION_PROMPT = [
   '你上一段回复因输出长度上限被截断了。请从断开处自然接续，',
   '不要重复已经输出的内容，不要重新开头，不要解释。',
+].join('')
+
+export const CONTEXT_RECOVERY_PROMPT = [
+  '上一轮因上下文空间不足而被截断，且没有生成可见正文。上下文已自动压缩，',
+  '请基于已有进度和工具结果直接继续完成任务，不要重复已经执行过的操作，不要解释。',
 ].join('')
 
 export const DEFAULT_COMPARE_WINDOW_CHARS = 2048
@@ -118,6 +125,8 @@ export function assessContinuationQuality({
  * @param {number} [input.minTextChars]
  * @param {{ ok: boolean, reason?: string }} [input.quality]
  * @param {string} [input.blockedReason]
+ * @param {boolean} [input.allowEmptyOutput] allow a reasoning-only truncated
+ *   turn to continue when context starvation is known (after compaction).
  * @returns {{ action: 'steer' | 'skip', nextState: { count: number, totalTokens: number }, reason?: string }}
  */
 export function decideContinue({
@@ -130,6 +139,7 @@ export function decideContinue({
   minTextChars,
   quality,
   blockedReason,
+  allowEmptyOutput = false,
 }) {
   const current = {
     count: Number.isInteger(state?.count) ? state.count : 0,
@@ -144,9 +154,8 @@ export function decideContinue({
   }
   if (blockedReason) return { action: 'skip', nextState: current, reason: blockedReason }
   if (Number.isFinite(textChars) && Number.isFinite(minTextChars) && textChars < minTextChars) {
-    return { action: 'skip', nextState: current, reason: 'empty-output' }
-  }
-  if (quality?.ok === false) {
+    if (!allowEmptyOutput) return { action: 'skip', nextState: current, reason: 'empty-output' }
+  } else if (quality?.ok === false) {
     return { action: 'skip', nextState: current, reason: quality.reason ?? 'duplicate-output' }
   }
   return {
@@ -163,8 +172,17 @@ export class AutoContinue {
    * @param {number} [options.duplicateMinChars]
    * @param {(message: string) => void} [options.log]
    * @param {(sessionId: string, status: object) => void} [options.onStatus]
+   * @param {(agent: object) => boolean} [options.isNearContextLimit]
    */
-  constructor({ limits, minTextChars = 8, duplicateMinChars = 32, compareWindowChars = DEFAULT_COMPARE_WINDOW_CHARS, log, onStatus }) {
+  constructor({
+    limits,
+    minTextChars = 8,
+    duplicateMinChars = 32,
+    compareWindowChars = DEFAULT_COMPARE_WINDOW_CHARS,
+    isNearContextLimit,
+    log,
+    onStatus,
+  }) {
     this.limits = limits
     this.minTextChars = Number.isInteger(minTextChars) && minTextChars >= 0 ? minTextChars : 8
     this.duplicateMinChars = Number.isInteger(duplicateMinChars) && duplicateMinChars > 0
@@ -173,6 +191,7 @@ export class AutoContinue {
     this.compareWindowChars = Number.isInteger(compareWindowChars) && compareWindowChars >= MIN_COMPARE_WINDOW_CHARS
       ? compareWindowChars
       : DEFAULT_COMPARE_WINDOW_CHARS
+    this.isNearContextLimit = typeof isNearContextLimit === 'function' ? isNearContextLimit : () => false
     /** @type {WeakMap<object, { reason?: { kind: string }, outputTokens: number, textChars: number, reasoningChars: number, textSample: string, textTail: string, previousTail?: string, consumed: boolean }>} */
     this.attempts = new WeakMap()
     /** @type {Map<string, { count: number, totalTokens: number }>} */
@@ -296,6 +315,16 @@ export class AutoContinue {
       ? attempt.outputTokens
       : Math.ceil((attempt.textChars + attempt.reasoningChars) / 3)
 
+    const emptyOutput = attempt.textChars < this.minTextChars
+    let recovery = false
+    if (emptyOutput) {
+      try {
+        recovery = this.isNearContextLimit(agent) === true
+      } catch {
+        recovery = false
+      }
+    }
+
     let quality
     if (attempt.previousTail !== undefined) {
       quality = assessContinuationQuality({
@@ -320,6 +349,7 @@ export class AutoContinue {
       textChars: attempt.textChars,
       minTextChars: this.minTextChars,
       quality,
+      allowEmptyOutput: recovery,
     })
 
     if (decision.action !== 'steer') {
@@ -347,7 +377,7 @@ export class AutoContinue {
     }
 
     const message = createUserMessage({
-      content: [{ type: 'text', text: CONTINUATION_PROMPT }],
+      content: [{ type: 'text', text: recovery && emptyOutput ? CONTEXT_RECOVERY_PROMPT : CONTINUATION_PROMPT }],
       source: { kind: 'context-guard-continue', attempt: decision.nextState.count },
     })
     try {
@@ -362,12 +392,14 @@ export class AutoContinue {
       awaitingContinuation: true,
       previousTail: attempt.textTail,
     })
-    this.log(`auto-continue #${decision.nextState.count} steered (~${outputTokens} truncated output tokens)`)
+    const recoveryUsed = recovery && emptyOutput
+    this.log(`auto-continue #${decision.nextState.count} steered${recoveryUsed ? ' (context-starvation recovery)' : ''} (~${outputTokens} truncated output tokens)`)
     this.onStatus(sessionId, {
       type: 'continue',
       count: decision.nextState.count,
       totalTokens: decision.nextState.totalTokens,
       outputTokens,
+      ...(recoveryUsed ? { recovery: true } : {}),
     })
   }
 }
