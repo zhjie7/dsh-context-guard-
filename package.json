@@ -1,6 +1,6 @@
 {
   "name": "dsh-context-guard",
-  "version": "0.2.1",
+  "version": "0.2.3",
   "description": "Single-plugin context guard for DeepSeek Harness local 64K models: dynamic compaction watermarks, auto-continue on max-tokens, tool-output spilling, and conflict diagnostics.",
   "type": "module",
   "license": "MIT",
